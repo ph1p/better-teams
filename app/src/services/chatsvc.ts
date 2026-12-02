@@ -18,6 +18,11 @@ export interface MessagePage {
   _metadata?: { backwardLink?: string; syncState?: string };
 }
 
+// One conversation row (properties carry consumptionhorizon).
+export function getConversation(cid: string) {
+  return call<{ properties?: Record<string, unknown> }>(chatAud(), `${conv(cid)}?view=msnp24Equivalent`);
+}
+
 // chatsvc caps pageSize at 200.
 export function getMessages(cid: string, pageSize = 30) {
   const n = Math.max(1, Math.min(pageSize, 200));

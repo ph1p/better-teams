@@ -61,6 +61,12 @@ function toActivity(raw: unknown, horizon: number): Activity | null {
   };
 }
 
+// Teams may empty its conversation store while running; the feed's row is then
+// briefly missing and every item would read as unread. Keep the last horizon,
+// and with none yet ask chatsvc.
+let lastHorizon = 0;
+const horizonOf = (props: unknown) => toMs(String(get(props, "consumptionhorizon") ?? "").split(";")[0]);
+
 async function feedHorizon() {
   let idb = 0;
   try {
@@ -75,11 +81,16 @@ async function feedHorizon() {
             r.onerror = () => res(undefined);
           })
         : undefined;
-    idb = toMs(String(get(get(row, "properties"), "consumptionhorizon") ?? "").split(";")[0]);
+    idb = horizonOf(get(row, "properties"));
   } catch {
-    // No conversation DB yet: everything counts as unread until it shows up.
+    /* no conversation DB: fall back below */
   }
-  return effectiveHorizon(FEED_ID, idb);
+  if (!idb && !lastHorizon) {
+    const r = await chatsvc.getConversation(FEED_ID);
+    if (r.ok) lastHorizon = horizonOf(r.data.properties);
+  }
+  if (idb) lastHorizon = idb;
+  return effectiveHorizon(FEED_ID, idb || lastHorizon);
 }
 
 async function localRows() {
