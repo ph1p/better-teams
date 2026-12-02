@@ -65,8 +65,15 @@ const nativeAll = (sel: string) =>
 const firstLine = (el: HTMLElement) => (el.innerText || "").trim().split("\n")[0].trim();
 
 function findNativeRow(conversationId: string, title?: string, team?: string) {
-  const rows = nativeAll('[role="treeitem"]');
+  // A team's General channel shares the team's id, so the team's own header row
+  // ("…/OneGQL_Team|<id>") and its "see all channels" row ("OneGQL_Team|<id>-see-all-channels")
+  // name it too. Clicking those folds the team instead of opening the channel:
+  // match the conversation row itself (value's last segment ends in "|<id>").
+  const rows = nativeAll('[role="treeitem"]').filter(
+    (r) => !/(^|\/)OneGQL_Team\|/.test(r.getAttribute("data-fui-tree-item-value") || ""),
+  );
   const byId =
+    rows.find((r) => (r.getAttribute("data-fui-tree-item-value") || "").endsWith("|" + conversationId)) ||
     rows.find((r) => (r.getAttribute("data-fui-tree-item-value") || "").includes(conversationId)) ||
     rows.find((r) => (r.outerHTML || "").includes(conversationId));
   if (byId) return byId;
