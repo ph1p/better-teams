@@ -26,9 +26,17 @@ export async function listMessages(
   conversationId: string,
   { channel = false, limit = 300, remoteLimit = limit }: ListOptions = {},
 ) {
-  const db = await open("replychain");
-  const stores = [...db.objectStoreNames].filter((s) => s.startsWith("replychains"));
-  const chains = (await Promise.all(stores.map((s) => getByPrefix(db, s, conversationId)))).flat();
+  // No replychain DB (Teams deleted or is rebuilding it): go remote below.
+  const db = await open("replychain").catch(() => null);
+  const chains = db
+    ? (
+        await Promise.all(
+          [...db.objectStoreNames]
+            .filter((s) => s.startsWith("replychains"))
+            .map((s) => getByPrefix(db, s, conversationId)),
+        )
+      ).flat()
+    : [];
 
   const byId = new Map<string, Message & { _v: number }>();
   for (const rcRaw of chains) {

@@ -1,5 +1,5 @@
 import type { Profile } from "../types";
-import { isConsumer, region } from "../services";
+import { chat, isConsumer, region } from "../services";
 import { CURRENT_OID, getAll, open } from "./idb";
 import { obj, str } from "./raw";
 
@@ -51,7 +51,8 @@ export async function loadProfiles() {
         ...(str(p.surname) ? { surname: str(p.surname) } : {}),
       };
     }
-    PROFILES = map;
+    // Merge: Teams may empty this store while running; names seen before stay.
+    PROFILES = { ...PROFILES, ...map };
   } catch {
     /* profiles optional */
   }
@@ -66,6 +67,39 @@ const EMPTY_PROFILE: Profile = {
   department: "",
   officeLocation: "",
 };
+
+// A name from a message (imdisplayname) for someone with no profile row, so
+// chat titles still read when the profiles store is empty.
+export function learnName(mri: string, displayName: string) {
+  if (!mri || !displayName || PROFILES[mri]?.displayName) return;
+  PROFILES[mri] = { ...EMPTY_PROFILE, ...PROFILES[mri], displayName };
+}
+
+// Profiles Teams never stored (or emptied): ask Teams' worker, as its hover
+// cards do. Each MRI once per session; work accounts only.
+const asked = new Set<string>();
+export async function fetchMissingProfiles(mris: string[]) {
+  if (isConsumer()) return;
+  const want = [...new Set(mris)].filter((m) => m.startsWith("8:orgid:") && !PROFILES[m]?.email && !asked.has(m));
+  for (const m of want) asked.add(m);
+  for (let i = 0; i < want.length; i += 100) {
+    const r = await chat.getUsers(want.slice(i, i + 100));
+    if (!r.ok) continue;
+    for (const p of r.data) {
+      if (!p.mri || !p.displayName) continue;
+      PROFILES[p.mri] = {
+        ...EMPTY_PROFILE,
+        ...PROFILES[p.mri],
+        displayName: p.displayName,
+        email: p.email ?? "",
+        jobTitle: p.jobTitle ?? "",
+        department: p.department ?? "",
+        ...(p.givenName ? { givenName: p.givenName } : {}),
+      };
+    }
+  }
+}
+
 export function profile(mri: string) {
   return PROFILES[mri] || EMPTY_PROFILE;
 }

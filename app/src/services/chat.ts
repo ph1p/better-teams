@@ -390,3 +390,37 @@ export function watchChatEvents(convId: string, onEvents: (events: ChatEvent[]) 
     },
   );
 }
+
+// A chat's member MRIs. Teams' worker answers from its store or the network
+// (`chatAwait`); it requires a callerInfo.
+export async function chatMembers(convId: string): Promise<CdlRes<string[]>> {
+  const r = check<{ memberIds?: string[] }>(
+    await cdl(
+      "conversationFromNetwork",
+      "query conversationFromNetwork($convId: ID!) {\n  chatAwait(convId: $convId) {\n    id\n    memberIds\n    __typename\n  }\n}",
+      { convId },
+      { callerInfo: "better-teams" },
+    ),
+    "chatAwait",
+  );
+  return r.ok ? { ok: true, data: r.data.memberIds ?? [] } : r;
+}
+
+export interface ShortProfile {
+  mri: string;
+  displayName: string;
+  email: string;
+  jobTitle: string;
+  department: string;
+  givenName: string;
+}
+
+// Short profiles by MRI, the call Teams makes for hover cards.
+export async function getUsers(mris: string[]): Promise<CdlRes<ShortProfile[]>> {
+  const r = await cdl<{ getUsers?: ShortProfile[] | null }>(
+    "ComponentsUserGetUsersQuery",
+    "query ComponentsUserGetUsersQuery($mriOrEmailArray: [ID!]!) {\n  getUsers(\n    mriOrEmailArray: $mriOrEmailArray\n    canBeSmtpAddress: false\n    isShortProfileRequested: true\n  ) {\n    mri\n    displayName\n    email\n    jobTitle\n    department\n    givenName\n    __typename\n  }\n}",
+    { mriOrEmailArray: mris },
+  );
+  return r.ok ? { ok: true, data: r.data.getUsers ?? [] } : r;
+}

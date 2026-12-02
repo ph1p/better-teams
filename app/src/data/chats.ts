@@ -1,10 +1,10 @@
 // Chat list: Teams' conversation store -> sidebar rows.
 import type { Chat, ChatKind, WriteResult } from "../types";
-import { chat } from "../services";
+import { chat, chatsvc } from "../services";
 import { isAppMri } from "../apps";
-import { getAll, myMri, open } from "./idb";
+import { forget, getAll, myMri, open } from "./idb";
 import { shortName } from "../names";
-import { profile } from "./profiles";
+import { fetchMissingProfiles, learnName, profile } from "./profiles";
 import { arr, get, mriOf, obj, parsed, str, toMs, type Dict } from "./raw";
 import { effectiveShown, isDeparted, withPending } from "./groups";
 import { effectiveHidden, effectiveHorizon, effectiveMarked, flushPendingHorizons } from "./readState";
@@ -125,11 +125,138 @@ function hasLeft(tp: Dict) {
   return (Number(tp.lastleaveat) || 0) > (Number(tp.lastjoinat) || 0);
 }
 
+// Teams may empty its IndexedDB while running (seen ~2 min after start: the
+// conversation store keeps only "48:notifications", origin usage 0) and keep
+// its data elsewhere. The list then comes from chatsvc, Teams' own sync call.
+// Member rosters and favorites are not in that response: keep the last ones
+// IndexedDB gave.
+const membersSeen = new Map<string, unknown[]>();
+let favsSeen = new Set<string>();
+let idbSeen = 0;
+const SMALL = 30;
+const CONV_TTL = 10_000;
+let remoteRows: { at: number; rows: Dict[] } | null = null;
+
+const REMOTE_TYPE: Record<string, string> = {
+  chat: "Chat",
+  meeting: "Meeting",
+  topic: "Topic",
+  space: "Space",
+  streamofnotes: "StreamOfNotes",
+};
+
+function firstId(v: unknown): string {
+  const f = arr(parsed(v))[0];
+  return typeof f === "string" ? f : str(get(f, "id"));
+}
+
+// chatsvc row -> the shape of Teams' IndexedDB row that buildChats reads.
+function fromRemote(c: Dict, me: string): Dict | null {
+  const tp = obj(c.threadProperties);
+  const type = REMOTE_TYPE[str(tp.threadType).toLowerCase()];
+  const id = str(c.id);
+  if (!type || !id) return null;
+  let members: unknown[] | undefined;
+  if (isOneToOneId(id) && me.startsWith("8:orgid:")) {
+    // "19:<oid>_<oid>@unq.gbl.spaces"
+    members = id
+      .slice(3, -"@unq.gbl.spaces".length)
+      .split("_")
+      .map((oid) => ({ id: "8:orgid:" + oid }));
+  }
+  return {
+    ...c,
+    type,
+    ...(members ? { members } : {}),
+    // A team's General channel is the team's own row; a private/shared channel
+    // is its own space under a parent team.
+    ...(type === "Space" ? { teamId: firstId(tp.parentSpaces) || id } : {}),
+  };
+}
+
+async function remoteConversations(): Promise<Dict[]> {
+  if (remoteRows && Date.now() - remoteRows.at < CONV_TTL) return remoteRows.rows;
+  const r = await chatsvc.listConversations();
+  if (!r.ok) throw new Error(`conversation list unavailable (${r.reason})`);
+  const me = myMri();
+  const rows = r.data.map((c) => fromRemote(obj(c), me)).filter((c): c is Dict => !!c);
+  remoteRows = { at: Date.now(), rows };
+  return rows;
+}
+
+// Untitled group chats need member names: ask Teams' worker for the rosters,
+// a few at a time. Each chat once per session.
+const rosterAsked = new Set<string>();
+async function fetchRosters(rows: Dict[]) {
+  const want = rows
+    .filter((c) => c.type === "Chat" && !c.members && !str(obj(c.threadProperties).topic))
+    .map((c) => str(c.id))
+    .filter((id) => !rosterAsked.has(id))
+    .slice(0, 40);
+  for (const id of want) rosterAsked.add(id);
+  for (let i = 0; i < want.length; i += 6) {
+    await Promise.all(
+      want.slice(i, i + 6).map(async (id) => {
+        const r = await chat.chatMembers(id);
+        if (r.ok && r.data.length)
+          membersSeen.set(
+            id,
+            r.data.map((m) => ({ id: m })),
+          );
+      }),
+    );
+  }
+}
+
 export async function listChats() {
   void flushPendingHorizons();
-  const db = await open("conversation");
-  const rows = (await getAll(db, "conversations", 10000)).map(obj);
-  const favs = (await favoritesFolder()).ids;
+  const [rows, folder] = await Promise.all([
+    open("conversation")
+      .then((db) => getAll(db, "conversations", 10000))
+      .then((all) => all.map(obj))
+      // Gone or being rebuilt: fall through to chatsvc.
+      .catch((): Dict[] => []),
+    favoritesFolder(),
+  ]);
+  let favs = folder.ids;
+  if (favs.size) favsSeen = favs;
+  const local = buildChats(rows, favs);
+  // A store emptied mid-run can keep a few rows (Notes, a channel): a short
+  // list, or one that shrank below half of the last full one, is checked
+  // against chatsvc and loses to it when that lists more.
+  const notShrunk = local.length * 2 >= idbSeen;
+  if (local.length >= SMALL && notShrunk) {
+    idbSeen = local.length;
+    for (const c of rows) if (c.id && arr(c.members).length) membersSeen.set(str(c.id), arr(c.members));
+    remoteRows = null;
+    return local;
+  }
+  if (!favs.size) favs = favsSeen;
+  let remote: Chat[] = [];
+  try {
+    const merged = (await remoteConversations()).map((c) => {
+      const members = c.members ? undefined : membersSeen.get(str(c.id));
+      return members ? { ...c, members } : c;
+    });
+    void fetchRosters(merged);
+    remote = buildChats(merged, favs);
+  } catch (e) {
+    // Unreachable: a short list stands only if it did not shrink; otherwise
+    // fail, so the sidebar keeps its last list.
+    if (local.length && notShrunk) return local;
+    throw e;
+  }
+  if (remote.length > local.length) {
+    // A stale handle, or a store Teams emptied: look the DB up again next time.
+    forget("conversation");
+    void fetchMissingProfiles(remote.flatMap((c) => c.members ?? []));
+    return remote;
+  }
+  if (!local.length) throw new Error("no conversations yet");
+  return local;
+}
+
+function buildChats(rows: Dict[], favs: Set<string>) {
   const spaces: Record<string, Dict> = {};
   for (const c of rows) if (c.type === "Space") spaces[str(c.id)] = c;
   const me = myMri();
@@ -168,6 +295,7 @@ export async function listChats() {
     const teamTp = obj(team && team.threadProperties);
     const teamName = team ? str(teamTp.spaceThreadTopic) || str(teamTp.topic) : "";
     const lastFromMe = mriOf(lm.from) === me;
+    if (!lastFromMe) learnName(mriOf(lm.from), str(lm.imdisplayname));
     // Read pointer = consumptionhorizon field 0 ("<msgId>;<ms>;<id>"). Checked
     // against Teams' own threadProperties.isRead: matches on all 250 chats, while
     // also honouring consumptionHorizonBookmark does not.

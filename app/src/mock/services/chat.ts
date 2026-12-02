@@ -1,7 +1,7 @@
 // Mock of src/services/chat.ts. Only watchChatEvents carries real behaviour
 // (the store's events); the writes exist for parity and act on the store too.
 import type { CdlRes } from "../../services/cdl";
-import type { ChatEvent, MessagePage, MsgRef, SendInput } from "../../services/chat";
+import type { ChatEvent, MessagePage, MsgRef, SendInput, ShortProfile } from "../../services/chat";
 import { ME } from "../fixtures";
 import * as store from "../store";
 
@@ -72,4 +72,13 @@ export function watchChatEvents(convId: string, onEvents: (events: ChatEvent[]) 
   return store.onChatEvent((id, type, messageId) => {
     if (id === convId) onEvents([{ type, convId: id, ...(messageId ? { messageId } : {}) }]);
   });
+}
+
+// The mock never reaches the chatsvc fallback that asks for these.
+export async function chatMembers(_convId: string): Promise<CdlRes<string[]>> {
+  return no("mock");
+}
+
+export async function getUsers(_mris: string[]): Promise<CdlRes<ShortProfile[]>> {
+  return no("mock");
 }

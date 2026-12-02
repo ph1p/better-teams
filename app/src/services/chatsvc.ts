@@ -3,7 +3,7 @@
 // client (Nov 2026). Returns raw payloads.
 
 import { chatAud, region } from "./auth";
-import { call } from "./http";
+import { call, type Res } from "./http";
 
 const base = () => `/api/chatsvc/${region("chatsvc")}/v1/users/ME/conversations`;
 const conv = (cid: string) => `${base()}/${encodeURIComponent(cid)}`;
@@ -86,4 +86,34 @@ export function putConversationProperty(cid: string, name: string, value: string
     headers: WRITE,
     body: { [name]: value },
   });
+}
+
+interface ConversationPage {
+  conversations?: unknown[];
+  _metadata?: { backwardLink?: string };
+}
+
+const PAGE = 200;
+const TYPES = encodeURIComponent(
+  "Passport|Skype|Lync|Thread|Agent|ShortCircuit|PSTN|Flxt|NotificationStream|ModernBots|secureConversation|InteropConversation",
+);
+
+// The whole conversation list (Teams' own sync call), up to 10 pages. Rows
+// carry type "Conversation" with threadProperties.threadType (chat, meeting,
+// topic, space, streamof…), but no member roster.
+export async function listConversations(): Promise<Res<unknown[]>> {
+  const out: unknown[] = [];
+  let r = await call<ConversationPage>(
+    chatAud(),
+    `${base()}?view=msnp24Equivalent&pageSize=${PAGE}&startTime=1&targetType=${TYPES}`,
+  );
+  for (let page = 0; page < 10; page++) {
+    if (!r.ok) return r;
+    const rows = r.data.conversations ?? [];
+    out.push(...rows);
+    const next = r.data._metadata?.backwardLink;
+    if (!next || rows.length < PAGE) break;
+    r = await call<ConversationPage>(chatAud(), next);
+  }
+  return { ok: true, status: 200, data: out };
 }

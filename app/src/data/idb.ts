@@ -33,8 +33,11 @@ export async function open(fragment: string) {
   if (!name) throw new Error(`IndexedDB not found for "${fragment}"`);
   const db = await new Promise<IDBDatabase>((res, rej) => {
     const r = indexedDB.open(name);
+    // An upgrade means the DB is gone (Teams deleted it between databases() and
+    // open): abort instead of creating an empty, store-less one under its name.
+    r.onupgradeneeded = () => r.transaction?.abort();
     r.onsuccess = () => res(r.result);
-    r.onerror = () => rej(r.error);
+    r.onerror = () => rej(r.error ?? new Error(`IndexedDB "${fragment}" is being rebuilt`));
   });
   // Teams upgrades its schema (e.g. replychains -> replychains-2) on reload;
   // drop our handle so the next call reopens the new version.
@@ -46,6 +49,18 @@ export async function open(fragment: string) {
   DB_CACHE[fragment] = db;
   if (name.split(":").length >= 3) CURRENT_OID = oidOf(name);
   return db;
+}
+
+// Drop a cached handle so the next open() looks the DB up again (it may have
+// been deleted and rebuilt, or a newer account/locale DB may exist by now).
+export function forget(fragment: string) {
+  const db = DB_CACHE[fragment];
+  delete DB_CACHE[fragment];
+  try {
+    db?.close();
+  } catch {
+    /* already closed */
+  }
 }
 
 export let CURRENT_OID = "";
