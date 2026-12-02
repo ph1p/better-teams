@@ -159,11 +159,13 @@ async function findTrouterWorker(): Promise<Conn | null> {
 // bearer to the page via self.__tcAuthIngest(header, url), exactly the forwarder
 // auth.ts exposes. The page vault files it by JWT aud like any in-page capture.
 // A header may arrive on requestWillBeSent (headers inline) or, when the browser
-// adds it later, on requestWillBeSentExtraInfo; we handle both and de-dupe so the
-// same bearer isn't shipped twice. Dev/CDP only; never runs against prod.
+// adds it later, on requestWillBeSentExtraInfo; we handle both and forward each
+// bearer at most once a minute. Dev/CDP only; never runs against prod.
 function tapWorkerAuth(worker: Conn, page: Conn, logFn: Log) {
-  const seen = new Set<string>(); // request ids we've already forwarded a header for
   const urls = new Map<string, string>(); // requestId -> url (extraInfo carries no url)
+  // Teams reuses one bearer for many requests: the page vault only needs new or
+  // renewed tokens.
+  const sentAt = new Map<string, number>(); // bearer -> last forwarded
   let forwarded = 0;
 
   const authOf = (headers: Record<string, string> | undefined): string => {
@@ -174,10 +176,12 @@ function tapWorkerAuth(worker: Conn, page: Conn, logFn: Log) {
     return "";
   };
 
-  const forward = (requestId: string, header: string, url: string) => {
-    if (!header || !/^Bearer /i.test(header) || seen.has(requestId)) return;
-    seen.add(requestId);
-    if (seen.size > 2000) seen.clear(); // bound memory on a long-lived session
+  const forward = (header: string, url: string) => {
+    if (!header || !/^Bearer /i.test(header)) return;
+    const now = Date.now();
+    if (now - (sentAt.get(header) || 0) < 60_000) return;
+    sentAt.set(header, now);
+    if (sentAt.size > 200) sentAt.clear();
     page
       .call("Runtime.evaluate", {
         expression: `self.__tcAuthIngest && self.__tcAuthIngest(${JSON.stringify(header)},${JSON.stringify(url || "")})`,
@@ -202,11 +206,11 @@ function tapWorkerAuth(worker: Conn, page: Conn, logFn: Log) {
       if (p.requestId) urls.set(p.requestId, url);
       if (urls.size > 2000) urls.clear();
       const h = authOf(p.request && p.request.headers);
-      if (h) forward(p.requestId, h, url);
+      if (h) forward(h, url);
     } else if (j.method === "Network.requestWillBeSentExtraInfo") {
       const p = j.params || {};
       const h = authOf(p.headers);
-      if (h) forward(p.requestId, h, urls.get(p.requestId) || "");
+      if (h) forward(h, urls.get(p.requestId) || "");
     }
   });
 
